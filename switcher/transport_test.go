@@ -701,3 +701,44 @@ func TestRejectedCredentialsAreTheProxysFault(t *testing.T) {
 		})
 	}
 }
+
+// net/http quotes a malformed response in its error, so a target can put any text
+// there. That must not pass for proof that the target saw nothing.
+func TestTransport_TargetTextIsNotProofOfProxyFault(t *testing.T) {
+	for _, text := range []string{
+		"username/password authentication failed",
+		"no acceptable authentication methods",
+		"Proxy Authentication Required",
+	} {
+		t.Run(text, func(t *testing.T) {
+			first := "http://" + cannedProxy(t, "HTTP/1.1 200 OK\r\n"+text+"\r\n\r\n")
+			second := newFakeProxy(t, "second", http.StatusOK)
+			p := newTestPool(t, PoolConfig{}, first, second.URL)
+			preferring(t, p, first)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://site.test/", strings.NewReader("payload"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := roundTripErr(NewTransport(p, quiet(TransportConfig{})), req); err == nil {
+				t.Error("expected the malformed response to be reported")
+			}
+			if second.hits.Load() != 0 || entryFor(t, p, first).Failures != 0 {
+				t.Errorf("the POST was repeated %d times, failures = %d", second.hits.Load(), entryFor(t, p, first).Failures)
+			}
+		})
+	}
+}
+
+// A SOCKS error includes the address, which the client chooses.
+func TestDialTunnel_AddressIsNotProofOfProxyFault(t *testing.T) {
+	proxy := "socks5://" + cannedProxy(t, "\x05\x00", "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+	p := newTestPool(t, PoolConfig{}, proxy)
+	conn, err := NewTransport(p, quiet(TransportConfig{})).DialTunnel(t.Context(), "no acceptable authentication methods:443")
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("expected an error")
+	}
+	if e := entryFor(t, p, proxy); e.Failures != 0 {
+		t.Fatalf("failures = %d: the address was read as an auth failure", e.Failures)
+	}
+}

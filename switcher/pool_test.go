@@ -340,3 +340,11 @@ func TestPool_BurstOfFailuresFromOneOutageDoesNotEvict(t *testing.T) {
 		t.Fatalf("failures = %d, want only the two before the cooldown", e.Failures)
 	}
 }
+
+func TestPool_ExcludesItselfByDefaultPortAndCase(t *testing.T) {
+	p := newTestPool(t, PoolConfig{ExcludeHosts: []string{"127.0.0.1:80", "LocalHost:1080", "[::1]:443"}},
+		"http://127.0.0.1", "socks5://LOCALHOST", "https://[::1]", "http://127.0.0.1:81")
+	if entries := p.Snapshot(); len(entries) != 1 || entries[0].URL.Host != "127.0.0.1:81" {
+		t.Fatalf("entries = %+v", entries)
+	}
+}

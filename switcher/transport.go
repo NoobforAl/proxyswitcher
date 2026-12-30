@@ -390,12 +390,9 @@ func isProxyFault(err error) bool {
 	if IsProxyFault(err) || isSOCKSAuthError(err) {
 		return true
 	}
+	// A 407 to CONNECT arrives as a proxyFaultError; see reportConnectRejection.
 	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "proxyconnect" {
-		return true
-	}
-	// net/http turns a refused CONNECT into an error holding the status text.
-	return strings.Contains(err.Error(), http.StatusText(http.StatusProxyAuthRequired))
+	return errors.As(err, &opErr) && opErr.Op == "proxyconnect"
 }
 
 // attemptRequest prepares req for one attempt. RoundTrippers must not modify

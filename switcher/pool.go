@@ -545,7 +545,10 @@ func (p *Pool) mergeLocked(raw string, tier Tier, source int) string {
 		return ""
 	}
 	key := u.String()
-	if slices.Contains(p.cfg.ExcludeHosts, u.Host) {
+	// Compare the address that would be dialed, so a missing port or different
+	// case cannot slip past.
+	addr := proxyAddr(u)
+	if slices.ContainsFunc(p.cfg.ExcludeHosts, func(host string) bool { return strings.EqualFold(host, addr) }) {
 		p.logger.Warn("skipping proxy that points at this proxyswitcher", "proxy", RedactURL(u))
 		return ""
 	}

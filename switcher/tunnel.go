@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -180,11 +179,18 @@ func dialSOCKS5(ctx context.Context, via *url.URL, addr string, dialer *net.Dial
 
 // isSOCKSAuthError reports whether a SOCKS5 proxy rejected our credentials.
 // Neither x/net nor net/http exports a value to compare with, but both use the
-// same text.
+// same text. Only the SOCKS dialer's own inner error is compared, and exactly,
+// because the full text can hold an address or a response that others control.
 func isSOCKSAuthError(err error) bool {
-	text := err.Error()
-	return strings.Contains(text, "username/password authentication failed") ||
-		strings.Contains(text, "no acceptable authentication methods")
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if !ok || opErr.Op != "socks connect" || opErr.Err == nil {
+		return false
+	}
+	switch opErr.Err.Error() {
+	case "username/password authentication failed", "no acceptable authentication methods":
+		return true
+	}
+	return false
 }
 
 // onceDialer hands the SOCKS dialer a connection that is already open.
