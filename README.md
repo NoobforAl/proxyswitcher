@@ -72,7 +72,7 @@ Limits you should know about:
 
 | Outcome | Examples | Effect |
 |---|---|---|
-| The proxy's fault | Can't connect, TLS failure with the proxy, 407 | Global penalty right away |
+| The proxy's fault | Can't connect, TLS failure with the proxy, rejected credentials (407 with `Proxy-Authenticate`, or a SOCKS5 auth failure) | Global penalty right away |
 | Unclear | 403, 429, 5xx, refused tunnel, timeout | Decided when the request ends |
 | Success | Any other response | Global success |
 
@@ -83,7 +83,7 @@ An unclear failure is decided by what happens next:
 
 **Scoring:** personal proxies start at 3 and public ones at 1. The highest score is used first, rotating among ties. A success adds 1 up to `max_score`, and a global failure subtracts 1. Below `blacklist_threshold`, a proxy is skipped for `cooldown`. A proxy is removed until restart when it has more than 10 global failures and at most 1 success, or a success rate of 10% or less after more than 10 attempts.
 
-**Outages:** when every proxy is on cooldown, one is retried every few seconds, and a success brings it straight back. So a short outage doesn't take the pool down for 30 minutes, and failed retries don't count towards removal.
+**Outages:** when every proxy is on cooldown, one is retried every few seconds, and a success brings it straight back. So a short outage doesn't take the pool down for 30 minutes, and failed retries don't count towards removal. Failures from requests already in flight when a proxy goes on cooldown don't count either.
 
 ## HTTPS and switching
 

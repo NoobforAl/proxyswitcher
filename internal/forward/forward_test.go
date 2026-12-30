@@ -330,3 +330,104 @@ func TestServe_StopsOnCancelAndClosesTunnels(t *testing.T) {
 		t.Fatal("the tunnel should be closed after shutdown")
 	}
 }
+
+func TestHTTP_TruncatedResponseIsNotPassedOffAsComplete(t *testing.T) {
+	up := newRecorder(t, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+	client, _ := startServer(t, up.url())
+	resp, err := client.Do(newRequest(t, http.MethodGet, "http://target.test/", http.NoBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("read %q with no error, but the upstream was cut off", body)
+	}
+}
+
+func TestServe_IdleTimeoutClosesIdleScraperClients(t *testing.T) {
+	up := newUpstream(t, "up", http.StatusOK)
+	addr, _ := startRelay(t, rawConfig{opts: Options{SwitchOnStatus: true, IdleTimeout: 100 * time.Millisecond}}, up.URL)
+	conn := dialTest(t, addr)
+	if _, err := io.WriteString(conn, "GET http://t.test/ HTTP/1.1\r\nHost: t.test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := io.ReadAll(conn); err != nil {
+		t.Fatalf("the idle connection was not closed: %v after %q", err, out)
+	}
+}
+
+// dialTest connects to addr with a deadline short enough to expose a hang.
+func dialTest(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	return conn
+}
+
+// connPair returns both ends of a TCP connection.
+func connPair(t *testing.T) (near, far net.Conn) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	near = dialTest(t, ln.Addr().String())
+	far, err = ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = far.Close() })
+	return near, far
+}
+
+func TestPipe_HalfClosedTunnelKeepsFlowing(t *testing.T) {
+	server := New(nil, Options{Logger: quietLogger()})
+	server.halfClose = 300 * time.Millisecond
+	tool, client := connPair(t)
+	upstream, target := connPair(t)
+	_ = upstream.SetDeadline(time.Time{})
+	piped := make(chan struct{})
+	go func() {
+		defer close(piped)
+		server.pipe(client, client, upstream)
+	}()
+
+	closeWrite(tool)
+	go func() {
+		for range 10 {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := target.Write([]byte("x")); err != nil {
+				return
+			}
+		}
+		_ = target.Close()
+	}()
+	if got, err := io.ReadAll(tool); err != nil || len(got) != 10 {
+		t.Fatalf("got %d bytes, %v; want all 10", len(got), err)
+	}
+	<-piped
+}
+
+func TestPipe_HalfClosedSilentTunnelEnds(t *testing.T) {
+	server := New(nil, Options{Logger: quietLogger()})
+	server.halfClose = 100 * time.Millisecond
+	tool, client := connPair(t)
+	upstream, _ := connPair(t)
+	_ = upstream.SetDeadline(time.Time{})
+	piped := make(chan struct{})
+	go func() {
+		defer close(piped)
+		server.pipe(client, client, upstream)
+	}()
+	closeWrite(tool)
+	select {
+	case <-piped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a silent half-closed tunnel was never closed")
+	}
+}

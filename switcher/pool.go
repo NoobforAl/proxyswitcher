@@ -299,7 +299,8 @@ func (p *Pool) rebuildOrderLocked() {
 }
 
 // Report records the outcome of a request made through u. Proxies no longer
-// in the pool are ignored.
+// in the pool are ignored, and so are further failures of a proxy that is
+// already on cooldown.
 func (p *Pool) Report(u *url.URL, success bool) {
 	if u == nil {
 		return
@@ -325,8 +326,14 @@ func (p *Pool) Report(u *url.URL, success bool) {
 	}
 	// A failed retry only extends the cooldown. Counting it would evict every
 	// proxy during a long outage, and leave the pool empty until a restart.
+	now := p.now()
 	if retrying {
-		e.cooldownUntil = p.now().Add(p.cfg.Cooldown)
+		e.cooldownUntil = now.Add(p.cfg.Cooldown)
+		return
+	}
+	// Requests already in flight when the cooldown began report the same outage
+	// again. Counting each one would let a single short outage evict the proxy.
+	if e.cooldownUntil.After(now) {
 		return
 	}
 	p.failLocked(key, e)
@@ -518,8 +525,15 @@ func (p *Pool) mergeLocked(raw string, tier Tier, source int) string {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		// The parse error quotes the raw URL, password included.
-		p.logger.Warn("skipping invalid proxy url", "tier", tier, "error", RedactText(err.Error()))
+		// The parse error quotes the raw URL, password included, and can also
+		// repeat just a piece of the password, so none of it is safe to log.
+		p.logger.Warn("skipping invalid proxy url; special characters in a password must be percent-encoded", "tier", tier)
+		return ""
+	}
+	// A password with an unescaped "/", "?" or "#" can still parse, with the rest
+	// of the password and the real host landing after the host.
+	if strings.Contains(u.Path+u.RawQuery+u.Fragment, "@") {
+		p.logger.Warn("skipping proxy url with a misplaced \"@\"; special characters in a password must be percent-encoded", "tier", tier)
 		return ""
 	}
 	if u.Host == "" {

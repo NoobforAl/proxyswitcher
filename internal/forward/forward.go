@@ -41,8 +41,8 @@ const (
 	// DefaultMaxConnections limits concurrent client connections. Past this
 	// point new connections wait, rather than exhausting file descriptors.
 	DefaultMaxConnections = 4096
-	// halfCloseTimeout limits how long a tunnel lingers after one side has
-	// finished, so a peer that never closes cannot pin it forever.
+	// halfCloseTimeout limits how long a tunnel may go without traffic after one
+	// side has finished, so a peer that never closes cannot pin it forever.
 	halfCloseTimeout = time.Minute
 )
 
@@ -71,6 +71,8 @@ type Server struct {
 	self           map[string]bool
 	idleTimeout    time.Duration
 	maxConnections int
+	// halfClose is halfCloseTimeout, shortened by tests.
+	halfClose time.Duration
 
 	tunnels sync.WaitGroup
 	// stopTunnels closes active tunnels, which http.Server.Shutdown does not
@@ -101,6 +103,7 @@ func New(transport *switcher.Transport, opts Options) *Server {
 		self:           self,
 		idleTimeout:    opts.IdleTimeout,
 		maxConnections: maxConnections,
+		halfClose:      halfCloseTimeout,
 		stopTunnels:    ctx,
 		stop:           cancel,
 	}
@@ -118,7 +121,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if !s.switchOnStatus {
 		return s.serveRaw(ctx, ln)
 	}
-	srv := &http.Server{Handler: s, ReadHeaderTimeout: readHeaderTimeout}
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: s.idleTimeout}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
 
@@ -184,7 +187,12 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	removeHopByHop(resp.Header)
 	maps.Copy(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	copyFlushing(w, resp.Body)
+	if err := copyFlushing(w, resp.Body); err != nil {
+		s.logger.Warn("response cut off", "host", r.URL.Host, "error", switcher.RedactText(err.Error()))
+		// Returning normally would end the response cleanly, so the client would
+		// take the part it got for the whole. This closes the connection instead.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // prepareBody buffers a small body so Transport can replay it. A larger one
@@ -216,20 +224,24 @@ func prepareBody(r *http.Request) error {
 }
 
 // copyFlushing streams body to the client as it arrives, so long-polling and
-// event-stream responses are not held back in a buffer.
-func copyFlushing(w http.ResponseWriter, body io.Reader) {
+// event-stream responses are not held back in a buffer. It returns an error only
+// when body fails before its end.
+func copyFlushing(w http.ResponseWriter, body io.Reader) error {
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := body.Read(buf)
 		if n > 0 {
 			if _, err := w.Write(buf[:n]); err != nil {
-				return
+				return nil
 			}
 			_ = rc.Flush()
 		}
+		if errors.Is(readErr, io.EOF) {
+			return nil
+		}
 		if readErr != nil {
-			return
+			return readErr
 		}
 	}
 }
@@ -323,8 +335,12 @@ func (s *Server) pipe(client net.Conn, clientReader io.Reader, upstream net.Conn
 
 	var halfClosed atomic.Bool
 	touch := func() {
-		if s.idleTimeout > 0 && !halfClosed.Load() {
-			deadline := time.Now().Add(s.idleTimeout)
+		limit := s.idleTimeout
+		if halfClosed.Load() && (limit <= 0 || limit > s.halfClose) {
+			limit = s.halfClose
+		}
+		if limit > 0 {
+			deadline := time.Now().Add(limit)
 			_ = client.SetDeadline(deadline)
 			_ = upstream.SetDeadline(deadline)
 		}
@@ -333,11 +349,9 @@ func (s *Server) pipe(client net.Conn, clientReader io.Reader, upstream net.Conn
 	transfer := func(dst net.Conn, src io.Reader) {
 		_, _ = io.Copy(dst, activityReader{src: src, touch: touch})
 		closeWrite(dst)
-		// One side finished; give the other a bounded time to follow.
+		// One side finished; from here the other may only pause briefly.
 		halfClosed.Store(true)
-		deadline := time.Now().Add(halfCloseTimeout)
-		_ = client.SetDeadline(deadline)
-		_ = upstream.SetDeadline(deadline)
+		touch()
 		done <- struct{}{}
 	}
 	go transfer(upstream, clientReader)

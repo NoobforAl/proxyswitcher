@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -790,4 +791,302 @@ func closedURL(t *testing.T) string {
 	u := srv.URL
 	srv.Close()
 	return u
+}
+
+// An upstream that dies mid-body must end the client connection too, or the tool
+// waits for bytes that will never come.
+func TestRelay_TruncatedResponseClosesClient(t *testing.T) {
+	for _, tc := range []struct{ name, response string }{
+		{"content-length", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"},
+		{"inside a chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"},
+		{"inside a chunk size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newRecorder(t, tc.response)
+			addr, _ := startRelay(t, rawConfig{}, up.url())
+			conn := dialTest(t, addr)
+			if _, err := io.WriteString(conn, "GET http://t.test/ HTTP/1.1\r\nHost: t.test\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(conn)
+			if err != nil || string(got) != tc.response {
+				t.Fatalf("got %q, %v; want %q and then a close", got, err, tc.response)
+			}
+		})
+	}
+}
+
+// deafUpstream answers after the request head and never reads the body.
+func deafUpstream(t *testing.T, response string) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			go func() {
+				if _, err := conn.Read(make([]byte, 512)); err != nil {
+					return
+				}
+				// Let the upload fill the socket buffers first.
+				time.Sleep(300 * time.Millisecond)
+				_, _ = io.WriteString(conn, response)
+			}()
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func TestRelay_EarlyAnswerToLargeUploadDoesNotHang(t *testing.T) {
+	for _, tc := range []struct{ name, response string }{
+		{"413", "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"},
+		{"407", "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, _ := startRelay(t, rawConfig{}, deafUpstream(t, tc.response))
+			conn := dialTest(t, addr)
+			const size = 64 << 20
+			go func() {
+				_, _ = io.WriteString(conn, "POST http://t.test/ HTTP/1.1\r\nHost: t.test\r\nContent-Length: "+strconv.Itoa(size)+"\r\n\r\n")
+				chunk := make([]byte, 1<<20)
+				for range size >> 20 {
+					if _, err := conn.Write(chunk); err != nil {
+						return
+					}
+				}
+			}()
+			_, err := io.Copy(io.Discard, conn)
+			if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+				t.Fatal("the relay is stuck writing to an upstream that stopped reading")
+			}
+		})
+	}
+}
+
+// countingReader produces endless data with no newline.
+type countingReader struct{ n int }
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	if r.n > 8<<20 {
+		return 0, io.EOF
+	}
+	for i := range p {
+		p[i] = 'a'
+	}
+	r.n += len(p)
+	return len(p), nil
+}
+
+func TestChunkedReader_BoundsLineLength(t *testing.T) {
+	src := &countingReader{}
+	_, err := io.ReadAll(&chunkedReader{br: bufio.NewReader(src)})
+	if !errors.Is(err, errBadChunk) || src.n > 2*maxHeadBytes {
+		t.Fatalf("err = %v after buffering %d bytes", err, src.n)
+	}
+}
+
+// interruptedReader returns each part in turn, with a timeout between them.
+type interruptedReader struct {
+	parts   []string
+	timeout bool
+}
+
+func (r *interruptedReader) Read(p []byte) (int, error) {
+	if r.timeout {
+		r.timeout = false
+		return 0, os.ErrDeadlineExceeded
+	}
+	if len(r.parts) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.parts[0])
+	r.parts = r.parts[1:]
+	r.timeout = true
+	return n, nil
+}
+
+// A 407 interrupts the body copy, and the replay continues with the same reader.
+func TestChunkedReader_InterruptedLineIsNotLost(t *testing.T) {
+	reader := &chunkedReader{br: bufio.NewReader(&interruptedReader{parts: []string{"1", "0;x\r\n0123456789abcdef\r\n0\r", "\n\r\n"}})}
+	var got []byte
+	for range 10 {
+		part, err := io.ReadAll(reader)
+		got = append(got, part...)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal(err)
+		}
+	}
+	if want := "10;x\r\n0123456789abcdef\r\n0\r\n\r\n"; string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// refusingSOCKS5 is reachable but cannot reach any target.
+func refusingSOCKS5(t *testing.T, hits *atomic.Int32) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			hits.Add(1)
+			go func() {
+				defer func() { _ = conn.Close() }()
+				buf := make([]byte, 512)
+				for _, reply := range []string{"\x05\x00", "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00"} {
+					if _, err := conn.Read(buf); err != nil {
+						return
+					}
+					_, _ = io.WriteString(conn, reply)
+				}
+			}()
+		}
+	}()
+	return "socks5://" + ln.Addr().String()
+}
+
+func TestRelay_BackoffLimitsDialAttempts(t *testing.T) {
+	var hits atomic.Int32
+	addr, _ := startRelay(t, rawConfig{}, refusingSOCKS5(t, &hits), refusingSOCKS5(t, &hits))
+	const request = "GET http://t.test/ HTTP/1.1\r\nHost: t.test\r\n\r\n"
+	if got := sendRaw(t, addr, request); !strings.HasPrefix(got, "HTTP/1.1 502") {
+		t.Errorf("response %q, want 502 because proxies were tried", got)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("first request made %d attempts, want 2", hits.Load())
+	}
+	sendRaw(t, addr, request)
+	if hits.Load() != 3 {
+		t.Fatalf("a request during backoff made %d attempts, want 1", hits.Load()-2)
+	}
+}
+
+func TestFramingOf_ObfuscatedHeadersAreAmbiguous(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		known  bool
+	}{
+		{"Content-Length: 5", true},
+		{"Content-Length:\t5 ", true},
+		{"Transfer-Encoding: Chunked", true},
+		{"Content-Length: +5", false},
+		{"Content-Length: -0", false},
+		{"Content-Length: \v5", false},
+		{"Content-Length : 5", false},
+		{"Transfer-Encoding : chunked", false},
+		{"Transfer-Encoding: \vchunked", false},
+	} {
+		if _, known := framingOf([]byte("POST / HTTP/1.1\r\n" + tc.header + "\r\n\r\n")); known != tc.known {
+			t.Errorf("%q: known = %v, want %v", tc.header, known, tc.known)
+		}
+	}
+	if _, err := io.ReadAll(&chunkedReader{br: bufio.NewReader(strings.NewReader("+5\r\nhello\r\n0\r\n\r\n"))}); !errors.Is(err, errBadChunk) {
+		t.Errorf("signed chunk size: err = %v", err)
+	}
+}
+
+type temporaryError struct{}
+
+func (temporaryError) Error() string   { return "too many open files" }
+func (temporaryError) Timeout() bool   { return false }
+func (temporaryError) Temporary() bool { return true }
+
+// flakyListener fails its first accepts with a temporary error.
+type flakyListener struct {
+	net.Listener
+	failures atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failures.Add(-1) >= 0 {
+		return nil, temporaryError{}
+	}
+	return l.Listener.Accept()
+}
+
+// serveOn runs a relay over one upstream on ln, and returns its stop function
+// and result.
+func serveOn(t *testing.T, ln net.Listener, up string) (stop func(), served <-chan error) {
+	t.Helper()
+	pool := switcher.NewPool(switcher.PoolConfig{Logger: quietLogger()}, switcher.StaticSource{Proxies: []string{up}})
+	pool.Refresh(t.Context())
+	server := New(switcher.NewTransport(pool, switcher.TransportConfig{Logger: quietLogger()}), Options{Logger: quietLogger()})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	result := make(chan error, 1)
+	go func() { result <- server.Serve(ctx, ln) }()
+	return cancel, result
+}
+
+func listenLocal(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln
+}
+
+func TestRelay_SurvivesTemporaryAcceptErrors(t *testing.T) {
+	ln := &flakyListener{Listener: listenLocal(t)}
+	ln.failures.Store(3)
+	_, served := serveOn(t, ln, newRecorder(t, okResponse).url())
+	select {
+	case err := <-served:
+		t.Fatalf("the server stopped: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if got := sendRaw(t, ln.Addr().String(), "GET http://t.test/ HTTP/1.1\r\nHost: t.test\r\n\r\n"); !strings.HasPrefix(got, "HTTP/1.1 200") {
+		t.Fatalf("response %q", got)
+	}
+}
+
+func TestRelay_IdleClientDoesNotDelayShutdown(t *testing.T) {
+	ln := listenLocal(t)
+	stop, served := serveOn(t, ln, newRecorder(t, okResponse).url())
+	conn := dialTest(t, ln.Addr().String())
+	if _, err := io.WriteString(conn, "GET http://t.test/ HTTP/1.1\r\nHost: t.test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, len(okResponse))); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	select {
+	case <-served:
+	case <-time.After(3 * time.Second):
+		t.Fatal("an idle client held up shutdown")
+	}
+}
+
+func TestRelay_ActiveRequestFinishesDuringShutdown(t *testing.T) {
+	ln := listenLocal(t)
+	stop, served := serveOn(t, ln, deafUpstream(t, okResponse))
+	conn := dialTest(t, ln.Addr().String())
+	if _, err := io.WriteString(conn, "GET http://t.test/ HTTP/1.1\r\nHost: t.test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	stop()
+	if got, err := io.ReadAll(conn); err != nil || string(got) != okResponse {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	<-served
 }

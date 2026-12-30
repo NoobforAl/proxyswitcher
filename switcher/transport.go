@@ -145,7 +145,11 @@ func NewTransport(pool *Pool, cfg TransportConfig) *Transport {
 		}
 		base.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
 		base.MaxIdleConnsPerHost = defaultMaxIdleConnsPerProxy
+	} else {
+		base = base.Clone()
 	}
+	limitDials(base, cfg.DialTimeout)
+	reportConnectRejection(base)
 	retry := make(map[int]bool, len(cfg.RetryStatus))
 	for _, code := range cfg.RetryStatus {
 		retry[code] = true
@@ -171,6 +175,43 @@ func NewTransport(pool *Pool, cfg TransportConfig) *Transport {
 		direct:       direct,
 		pins:         make(map[string]sitePin),
 		backoffs:     make(map[string]time.Time),
+	}
+}
+
+// limitDials applies timeout to every connection tr opens.
+func limitDials(tr *http.Transport, timeout time.Duration) {
+	dial := tr.DialContext
+	if dial == nil {
+		if tr.Dial != nil { //nolint:staticcheck // callers may still set the deprecated field, which must keep working
+			return
+		}
+		dial = (&net.Dialer{}).DialContext
+		// net/http stops negotiating HTTP/2 by itself once DialContext is set.
+		if tr.TLSClientConfig == nil && tr.DialTLSContext == nil {
+			tr.ForceAttemptHTTP2 = true
+		}
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return dial(ctx, network, addr)
+	}
+}
+
+// reportConnectRejection marks a 407 to CONNECT as the proxy's fault. net/http's
+// own error holds only the reason phrase, which a proxy can word as it likes.
+func reportConnectRejection(tr *http.Transport) {
+	next := tr.OnProxyConnectResponse
+	tr.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, resp *http.Response) error {
+		if next != nil {
+			if err := next(ctx, proxy, req, resp); err != nil {
+				return err
+			}
+		}
+		if resp.StatusCode == http.StatusProxyAuthRequired {
+			return &proxyFaultError{fmt.Errorf("proxy refused CONNECT with status %d", resp.StatusCode)}
+		}
+		return nil
 	}
 }
 
@@ -268,7 +309,7 @@ loop:
 			if !mayRepeat || !attempts.RetryAfterAmbiguous() {
 				break loop
 			}
-		case resp.StatusCode == http.StatusProxyAuthRequired:
+		case proxyRejectedAuth(proxy, req, resp):
 			attempts.ProxyFault(proxy)
 		case t.retry[resp.StatusCode] && mayRepeat:
 			attempts.Ambiguous(proxy)
@@ -334,10 +375,19 @@ func (b *releaseOnClose) Close() error {
 	return err
 }
 
+// proxyRejectedAuth reports whether resp is an HTTP proxy's own auth challenge,
+// which means the target saw nothing. A 407 through a tunnel or a direct route,
+// or one with no challenge, is the target's answer.
+func proxyRejectedAuth(proxy *url.URL, req *http.Request, resp *http.Response) bool {
+	return resp.StatusCode == http.StatusProxyAuthRequired &&
+		proxy != nil && proxy.Scheme != "socks5" && req.URL.Scheme == "http" &&
+		resp.Header.Get("Proxy-Authenticate") != ""
+}
+
 // isProxyFault reports whether err proves the proxy failed before the target
 // could have seen anything.
 func isProxyFault(err error) bool {
-	if IsProxyFault(err) {
+	if IsProxyFault(err) || isSOCKSAuthError(err) {
 		return true
 	}
 	var opErr *net.OpError

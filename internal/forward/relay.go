@@ -36,6 +36,9 @@ const (
 	maxReplayBytes = 1 << 20
 
 	relayBufferSize = 32 << 10
+
+	// maxAcceptDelay limits the pause after a temporary accept error.
+	maxAcceptDelay = time.Second
 )
 
 var errHeadTooLarge = errors.New("head too large")
@@ -43,15 +46,26 @@ var errHeadTooLarge = errors.New("head too large")
 func (s *Server) serveRaw(ctx context.Context, ln net.Listener) error {
 	acceptErr := make(chan error, 1)
 	go func() {
+		var delay time.Duration
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
-				acceptErr <- err
-				return
+				if !isTemporary(err) {
+					acceptErr <- err
+					return
+				}
+				delay = min(max(2*delay, 5*time.Millisecond), maxAcceptDelay)
+				s.logger.Warn("accepting a connection failed; retrying", "error", err, "delay", delay)
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+				}
+				continue
 			}
+			delay = 0
 			s.tunnels.Go(func() {
 				defer func() { _ = conn.Close() }()
-				s.handleRaw(conn)
+				s.handleRaw(ctx, conn)
 			})
 		}
 	}()
@@ -80,8 +94,16 @@ func (s *Server) serveRaw(ctx context.Context, ln net.Listener) error {
 	return nil
 }
 
-// handleRaw serves one client connection, one request at a time.
-func (s *Server) handleRaw(client net.Conn) {
+// isTemporary reports whether an accept error, such as running out of file
+// descriptors, can pass. net/http's server retries the same ones.
+func isTemporary(err error) bool {
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Temporary() //nolint:staticcheck // deprecated, but still the only way to recognize these
+}
+
+// handleRaw serves one client connection, one request at a time. Once ctx is
+// canceled it takes no new request.
+func (s *Server) handleRaw(ctx context.Context, client net.Conn) {
 	stop := context.AfterFunc(s.stopTunnels, func() { _ = client.Close() })
 	defer stop()
 
@@ -89,7 +111,12 @@ func (s *Server) handleRaw(client net.Conn) {
 	wait := readHeaderTimeout
 	for {
 		_ = client.SetReadDeadline(time.Now().Add(wait))
+		stopWaiting := context.AfterFunc(ctx, func() { _ = client.SetReadDeadline(time.Unix(1, 0)) })
 		head, err := readHead(br)
+		if !stopWaiting() {
+			// Shutting down. Nothing from this request has been sent on.
+			return
+		}
 		switch {
 		case errors.Is(err, errHeadTooLarge):
 			writeSynthetic(client, http.StatusRequestHeaderFieldsTooLarge, "http_request_error", "request head too large")
@@ -149,21 +176,35 @@ func (s *Server) rawHTTP(client net.Conn, br *bufio.Reader, req *requestHead) bo
 	attempts := s.transport.Begin(switcher.HostKey(req.addr), 0)
 	body := req.bodyReader(br)
 	var replay []byte
+	tried := false
+	// fail answers once no route is left. "No proxy available" would be wrong
+	// after some were tried.
+	fail := func() bool {
+		attempts.Finish()
+		if tried {
+			writeSynthetic(client, http.StatusBadGateway, "destination_unavailable", "all upstream attempts failed")
+		} else {
+			writeSynthetic(client, http.StatusServiceUnavailable, "destination_unavailable", "no proxy available")
+		}
+		return false
+	}
 	for {
 		via, err := attempts.Next()
 		if err != nil {
-			attempts.Finish()
-			writeSynthetic(client, http.StatusServiceUnavailable, "destination_unavailable", "no proxy available")
-			return false
+			return fail()
 		}
+		tried = true
 		upstream, err := s.dialRelay(via, req.addr)
 		if err != nil {
 			s.logger.Info("switching proxy after connection failure",
 				"attempt", attempts.Number(), "error", switcher.RedactText(err.Error()))
 			if switcher.IsProxyFault(err) {
 				attempts.ProxyFault(via)
-			} else {
-				attempts.Ambiguous(via)
+				continue
+			}
+			attempts.Ambiguous(via)
+			if !attempts.RetryAfterAmbiguous() {
+				return fail()
 			}
 			continue
 		}
@@ -223,7 +264,7 @@ func (s *Server) exchange(client net.Conn, clientReader io.Reader, upstream net.
 		return outcomeNoResponse, false
 	}
 	copier.start()
-	defer copier.stop()
+	defer copier.abort()
 
 	reader := bufio.NewReaderSize(upstream, relayBufferSize)
 	proxied := via != nil && via.Scheme != "socks5"
@@ -256,7 +297,7 @@ func (s *Server) exchange(client net.Conn, clientReader io.Reader, upstream net.
 			s.writeClient(client, req.responseHead(head))
 			framed, known := responseBody(reader, req.method, status, head)
 			complete := s.copyResponse(client, upstream, framed)
-			copier.stop()
+			copier.abort()
 			return outcomeDelivered, complete && known && copier.finished && !req.wantsClose()
 		}
 	}
@@ -325,6 +366,7 @@ type bodyCopier struct {
 	done    chan struct{}
 	mu      sync.Mutex
 	stopped bool
+	aborted bool
 }
 
 func newBodyCopier(s *Server, client net.Conn, src io.Reader, dst net.Conn, replay []byte) *bodyCopier {
@@ -348,7 +390,9 @@ func (c *bodyCopier) start() {
 				} else if !c.overflow {
 					c.captured = append(c.captured, buf[:n]...)
 				}
-				c.server.touch(c.dst.SetWriteDeadline)
+				if !c.armWrite() {
+					return
+				}
 				if _, writeErr := c.dst.Write(buf[:n]); writeErr != nil {
 					return
 				}
@@ -373,7 +417,31 @@ func (c *bodyCopier) armRead() bool {
 	return true
 }
 
-// stop ends the copy and waits for it, leaving the client connection usable.
+// armWrite does the same for the write deadline and abort.
+func (c *bodyCopier) armWrite() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.aborted {
+		return false
+	}
+	c.server.touch(c.dst.SetWriteDeadline)
+	return true
+}
+
+// abort is stop for when the upstream is finished with. It also interrupts a
+// write, which would otherwise block for as long as an upstream that has already
+// answered leaves the rest of the body unread.
+func (c *bodyCopier) abort() {
+	c.mu.Lock()
+	if c.started && !c.aborted {
+		_ = c.dst.SetWriteDeadline(time.Unix(1, 0))
+	}
+	c.aborted = true
+	c.mu.Unlock()
+	c.stop()
+}
+
+// stop ends the copy and waits for it, leaving both connections usable.
 func (c *bodyCopier) stop() {
 	c.mu.Lock()
 	already := c.stopped
@@ -573,22 +641,28 @@ type bodyKind struct {
 
 // framingOf reads a head's framing headers. The second result is false when they
 // are ambiguous or invalid, as request smuggling tests make them on purpose: more
-// than one length, a length with chunked encoding, or an encoding other than
-// plain chunked.
+// than one length, a length with chunked encoding, an encoding other than plain
+// chunked, or a spelling that only some parsers accept.
 func framingOf(head []byte) (bodyKind, bool) {
 	var kind bodyKind
 	lengths, encodings := 0, 0
 	for _, line := range splitLines(head)[1:] {
-		_, raw, _ := bytes.Cut(line, []byte(":"))
-		value := strings.TrimSpace(string(raw))
-		switch fieldName(line) {
+		name, raw, _ := bytes.Cut(line, []byte(":"))
+		value := strings.Trim(strings.TrimRight(string(raw), "\r\n"), " \t")
+		field := fieldName(line)
+		if (field == "content-length" || field == "transfer-encoding") && len(name) != len(field) {
+			// Whitespace around the name: some parsers ignore such a header.
+			return kind, false
+		}
+		switch field {
 		case "content-length":
 			lengths++
-			n, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || n < 0 {
+			// Unlike ParseInt, this refuses a sign.
+			n, err := strconv.ParseUint(value, 10, 63)
+			if err != nil {
 				return kind, false
 			}
-			kind.length = n
+			kind.length = int64(n)
 			kind.present = true
 		case "transfer-encoding":
 			encodings++
@@ -621,7 +695,7 @@ func (r *requestHead) bodyReader(br *bufio.Reader) io.Reader {
 	case kind.chunked:
 		return &chunkedReader{br: br}
 	case kind.present:
-		return io.LimitReader(br, kind.length)
+		return &lengthReader{br: br, remaining: kind.length}
 	case headHasField(r.raw, "upgrade"):
 		return br
 	default:
@@ -643,20 +717,43 @@ func responseBody(reader *bufio.Reader, method string, status int, head []byte) 
 	case kind.chunked:
 		return &chunkedReader{br: reader}, true
 	default:
-		return io.LimitReader(reader, kind.length), true
+		return &lengthReader{br: reader, remaining: kind.length}, true
 	}
+}
+
+// lengthReader reads a body of known length. Unlike io.LimitReader, it reports a
+// body cut short as an error, so it is not mistaken for a complete one.
+type lengthReader struct {
+	br        *bufio.Reader
+	remaining int64
+}
+
+func (l *lengthReader) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n, err := l.br.Read(p[:min(int64(len(p)), l.remaining)])
+	l.remaining -= int64(n)
+	if errors.Is(err, io.EOF) && l.remaining > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // chunkedReader passes a chunked body through byte for byte, including chunk
 // sizes and trailers, and returns io.EOF after the final chunk. It stays unread
-// past that point. Input that is not valid chunked encoding gets an error, which
-// closes the connection rather than guessing where the message ends.
+// past that point. Input that is cut short or is not valid chunked encoding gets
+// an error, which closes the connection rather than guessing where the message
+// ends. After any other error, such as a timeout, reading can continue.
 type chunkedReader struct {
-	br        *bufio.Reader
+	br *bufio.Reader
+	// partial is the start of a line whose end has not arrived yet.
+	partial   []byte
 	pending   []byte
 	remaining int64
 	trailers  bool
 	done      bool
+	truncated bool
 }
 
 var errBadChunk = errors.New("invalid chunked encoding")
@@ -671,12 +768,18 @@ func (c *chunkedReader) Read(p []byte) (int, error) {
 		if c.done {
 			return 0, io.EOF
 		}
+		if c.truncated {
+			return 0, io.ErrUnexpectedEOF
+		}
 		if c.remaining > 0 {
 			limit := min(int64(len(p)), c.remaining)
 			n, err := c.br.Read(p[:limit])
 			c.remaining -= int64(n)
 			if n > 0 {
 				return n, nil
+			}
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
 			}
 			return 0, err
 		}
@@ -688,14 +791,26 @@ func (c *chunkedReader) Read(p []byte) (int, error) {
 
 // nextLine reads one size or trailer line into pending.
 func (c *chunkedReader) nextLine() error {
-	line, err := c.br.ReadBytes('\n')
-	if err != nil {
-		return err
+	for {
+		part, err := c.br.ReadSlice('\n')
+		c.partial = append(c.partial, part...)
+		if len(c.partial) > maxHeadBytes {
+			return errBadChunk
+		}
+		if err == nil {
+			break
+		}
+		if errors.Is(err, io.EOF) {
+			// Pass on what did arrive, then report the early end.
+			c.pending, c.partial, c.truncated = c.partial, nil, true
+			return nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return err
+		}
 	}
-	if len(line) > maxHeadBytes {
-		return errBadChunk
-	}
-	c.pending = line
+	line := c.partial
+	c.pending, c.partial = line, nil
 	text := strings.TrimRight(string(line), "\r\n")
 	switch {
 	case c.trailers:
@@ -704,11 +819,11 @@ func (c *chunkedReader) nextLine() error {
 		// The line ending that follows a chunk's data.
 	default:
 		size, _, _ := strings.Cut(text, ";")
-		n, parseErr := strconv.ParseInt(strings.TrimSpace(size), 16, 64)
-		if parseErr != nil || n < 0 {
+		n, parseErr := strconv.ParseUint(strings.Trim(size, " \t"), 16, 63)
+		if parseErr != nil {
 			return errBadChunk
 		}
-		c.remaining = n
+		c.remaining = int64(n)
 		c.trailers = n == 0
 	}
 	return nil

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -110,9 +111,26 @@ func ProxyAuthorization(via *url.URL) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(creds))
 }
 
+// proxyAddr returns via's host:port, with the scheme's default port when the URL
+// has none, as net/http does.
+func proxyAddr(via *url.URL) string {
+	port := via.Port()
+	if port == "" {
+		switch via.Scheme {
+		case "https":
+			port = "443"
+		case "socks5":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(via.Hostname(), port)
+}
+
 func dialProxy(ctx context.Context, via *url.URL) (net.Conn, error) {
 	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", via.Host)
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr(via))
 	if err != nil {
 		return nil, &proxyFaultError{err}
 	}
@@ -130,7 +148,7 @@ func dialProxy(ctx context.Context, via *url.URL) (net.Conn, error) {
 func dialSOCKS5(ctx context.Context, via *url.URL, addr string, dialer *net.Dialer) (net.Conn, error) {
 	// Reach the proxy first, so an unreachable proxy is told apart from a target
 	// the proxy cannot reach. The SOCKS dialer then uses this connection.
-	first, err := dialer.DialContext(ctx, "tcp", via.Host)
+	first, err := dialer.DialContext(ctx, "tcp", proxyAddr(via))
 	if err != nil {
 		return nil, &proxyFaultError{err}
 	}
@@ -139,7 +157,7 @@ func dialSOCKS5(ctx context.Context, via *url.URL, addr string, dialer *net.Dial
 		password, _ := via.User.Password()
 		auth = &proxy.Auth{User: via.User.Username(), Password: password}
 	}
-	d, err := proxy.SOCKS5("tcp", via.Host, auth, onceDialer{conn: first})
+	d, err := proxy.SOCKS5("tcp", proxyAddr(via), auth, onceDialer{conn: first})
 	if err != nil {
 		_ = first.Close()
 		return nil, &proxyFaultError{err}
@@ -152,9 +170,21 @@ func dialSOCKS5(ctx context.Context, via *url.URL, addr string, dialer *net.Dial
 	conn, err := cd.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		_ = first.Close()
+		if isSOCKSAuthError(err) {
+			return nil, &proxyFaultError{err}
+		}
 		return nil, err
 	}
 	return conn, nil
+}
+
+// isSOCKSAuthError reports whether a SOCKS5 proxy rejected our credentials.
+// Neither x/net nor net/http exports a value to compare with, but both use the
+// same text.
+func isSOCKSAuthError(err error) bool {
+	text := err.Error()
+	return strings.Contains(text, "username/password authentication failed") ||
+		strings.Contains(text, "no acceptable authentication methods")
 }
 
 // onceDialer hands the SOCKS dialer a connection that is already open.

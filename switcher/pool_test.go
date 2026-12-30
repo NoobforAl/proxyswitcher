@@ -84,14 +84,22 @@ func TestPool_CooldownExpiryReAdmits(t *testing.T) {
 	}
 }
 
+// failApart reports n failures far enough apart that each is its own outage.
+func failApart(p *Pool, u *url.URL, n int) {
+	now := p.now()
+	p.now = func() time.Time { return now }
+	for range n {
+		now = now.Add(p.cfg.Cooldown + time.Second)
+		p.Report(u, false)
+	}
+}
+
 func TestPool_EvictsChronicallyFailingProxyAndKeepsItBanned(t *testing.T) {
 	src := StaticSource{Proxies: []string{"http://a:1"}}
 	p := NewPool(PoolConfig{Logger: discardLogger()}, src)
 	p.Refresh(context.Background())
 	u := mustURL(t, "http://a:1")
-	for range DefaultEvictAfterFailures + 1 {
-		p.Report(u, false)
-	}
+	failApart(p, u, DefaultEvictAfterFailures+1)
 	if len(p.Snapshot()) != 0 {
 		t.Fatal("expected eviction")
 	}
@@ -104,9 +112,7 @@ func TestPool_EvictsChronicallyFailingProxyAndKeepsItBanned(t *testing.T) {
 func TestPool_DoesNotEvictBelowFailureThreshold(t *testing.T) {
 	p := newTestPool(t, PoolConfig{}, "http://a:1")
 	u := mustURL(t, "http://a:1")
-	for range DefaultEvictAfterFailures {
-		p.Report(u, false)
-	}
+	failApart(p, u, DefaultEvictAfterFailures)
 	if len(p.Snapshot()) != 1 {
 		t.Fatal("proxy was evicted too early")
 	}
@@ -118,9 +124,7 @@ func TestPool_DoesNotEvictProxyWithEnoughSuccesses(t *testing.T) {
 	for range 5 {
 		p.Report(u, true)
 	}
-	for range DefaultEvictAfterFailures + 1 {
-		p.Report(u, false)
-	}
+	failApart(p, u, DefaultEvictAfterFailures+1)
 	if len(p.Snapshot()) != 1 {
 		t.Fatal("a proxy with a 31% success rate should stay on cooldown, not be evicted")
 	}
@@ -132,9 +136,7 @@ func TestPool_EvictsHighVolumeBadSuccessRate(t *testing.T) {
 	for range 10 {
 		p.Report(u, true)
 	}
-	for range 90 {
-		p.Report(u, false)
-	}
+	failApart(p, u, 90)
 	if len(p.Snapshot()) != 0 {
 		t.Fatal("a proxy with a 10% success rate should be evicted")
 	}
@@ -143,9 +145,7 @@ func TestPool_EvictsHighVolumeBadSuccessRate(t *testing.T) {
 func TestPool_ConfigurableEviction(t *testing.T) {
 	p := newTestPool(t, PoolConfig{EvictAfterFailures: 2}, "http://a:1")
 	u := mustURL(t, "http://a:1")
-	for range 3 {
-		p.Report(u, false)
-	}
+	failApart(p, u, 3)
 	if len(p.Snapshot()) != 0 {
 		t.Fatal("expected eviction at the configured threshold")
 	}
@@ -293,5 +293,50 @@ func TestRedact(t *testing.T) {
 	}
 	if redactErr(nil) != nil {
 		t.Error("redactErr(nil) should be nil")
+	}
+}
+
+func TestPool_AwkwardPasswordsNeverReachLogs(t *testing.T) {
+	for _, raw := range []string{
+		"http://user:abc/s3cret@host:1",
+		"http://user:abc@s3cret%zz@host:1",
+		`http://user:abc"s3cret%zz@host:1`,
+		"http://user:abc s3cret@host:1",
+		"http://user:1#s3cret@host:1",
+		"http://user:1/s3cret@host:1",
+		"http://user:1?s3cret@host:1",
+	} {
+		var logs bytes.Buffer
+		p := NewPool(PoolConfig{Logger: slog.New(slog.NewTextHandler(&logs, nil))},
+			StaticSource{Proxies: []string{raw}})
+		p.Refresh(context.Background())
+		if len(p.Snapshot()) != 0 {
+			t.Errorf("%s: should be skipped", raw)
+		}
+		if strings.Contains(logs.String(), "s3cret") {
+			t.Errorf("%s: password leaked into logs: %s", raw, logs.String())
+		}
+	}
+	for _, text := range []string{
+		`Get "http://user:abc/s3cret@host:1": boom`,
+		`Get "http://user:abc@s3cret@host:1": boom`,
+		`Get "http://user:abc'\"s3cret@host:1": boom`,
+	} {
+		if got := RedactText(text); got != `Get "http://host:1": boom` {
+			t.Errorf("RedactText(%s) = %s", text, got)
+		}
+	}
+}
+
+// Many requests can be in flight when a proxy goes down. They all report the
+// same outage, which must not ban the proxy until a restart.
+func TestPool_BurstOfFailuresFromOneOutageDoesNotEvict(t *testing.T) {
+	p := newTestPool(t, PoolConfig{}, "http://a:1")
+	u := mustURL(t, "http://a:1")
+	for range 50 {
+		p.Report(u, false)
+	}
+	if e := entryFor(t, p, "http://a:1"); e.Failures != 2 {
+		t.Fatalf("failures = %d, want only the two before the cooldown", e.Failures)
 	}
 }

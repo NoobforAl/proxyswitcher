@@ -570,3 +570,134 @@ func TestDialTunnel_ThroughSOCKS5(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	assertEcho(t, conn)
 }
+
+// A 407 that came through a tunnel is the target's own answer: the proxy did its
+// job, and sending the request again would deliver it twice.
+func TestTransport_407FromTargetInsideTunnelIsNotRepeated(t *testing.T) {
+	var delivered atomic.Int32
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		delivered.Add(1)
+		w.Header().Set("Proxy-Authenticate", "Basic")
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(target.Close)
+	base, ok := target.Client().Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("unexpected transport")
+	}
+	first, _ := fakeConnectProxy(t, http.StatusOK, nil)
+	second, _ := fakeConnectProxy(t, http.StatusOK, nil)
+	p := newTestPool(t, PoolConfig{}, first, second)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target.URL, strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := NewTransport(p, quiet(TransportConfig{Base: base})).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusProxyAuthRequired || delivered.Load() != 1 {
+		t.Fatalf("status %d, delivered %d times, want the target's 407 once", resp.StatusCode, delivered.Load())
+	}
+	for _, e := range p.Snapshot() {
+		if e.Failures != 0 {
+			t.Fatalf("%s was penalized for the target's answer", e.URL)
+		}
+	}
+}
+
+func TestTransport_DialTimeoutAppliesToRoundTrip(t *testing.T) {
+	p := newTestPool(t, PoolConfig{}, "http://proxy.test:1")
+	base := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://site.test/", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = roundTripErr(NewTransport(p, quiet(TransportConfig{Base: base, DialTimeout: 50 * time.Millisecond})), req)
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("err = %v, ctx = %v, want the dial timeout to end the attempt", err, ctx.Err())
+	}
+}
+
+func TestDialThrough_ProxyWithoutPortUsesDefault(t *testing.T) {
+	rt := NewTransport(newTestPool(t, PoolConfig{}), quiet(TransportConfig{DialTimeout: 200 * time.Millisecond}))
+	for _, raw := range []string{"http://127.0.0.1", "https://127.0.0.1", "socks5://127.0.0.1", "http://[::1]"} {
+		conn, err := rt.DialThrough(t.Context(), mustURL(t, raw), "127.0.0.1:1")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err != nil && strings.Contains(err.Error(), "missing port") {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+}
+
+// cannedProxy reads something, then writes each reply in turn, reading between.
+func cannedProxy(t *testing.T, replies ...string) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 4096)
+				for _, reply := range replies {
+					if _, err := conn.Read(buf); err != nil {
+						return
+					}
+					_, _ = io.WriteString(conn, reply)
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestRejectedCredentialsAreTheProxysFault(t *testing.T) {
+	for _, tc := range []struct{ name, proxy string }{
+		{"socks5 wrong password", "socks5://user:pass@" + cannedProxy(t, "\x05\x02", "\x01\x01")},
+		{"socks5 no acceptable method", "socks5://" + cannedProxy(t, "\x05\xff")},
+		{"CONNECT 407 with its own reason", "http://" + cannedProxy(t, "HTTP/1.1 407 Nope\r\nContent-Length: 0\r\n\r\n")},
+	} {
+		t.Run(tc.name+"/RoundTrip", func(t *testing.T) {
+			p := newTestPool(t, PoolConfig{}, tc.proxy)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://127.0.0.1:1/", http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := roundTripErr(NewTransport(p, quiet(TransportConfig{})), req); err == nil {
+				t.Fatal("expected an error")
+			}
+			if e := entryFor(t, p, tc.proxy); e.Failures != 1 {
+				t.Fatalf("failures = %d, want an immediate penalty", e.Failures)
+			}
+		})
+		t.Run(tc.name+"/DialTunnel", func(t *testing.T) {
+			p := newTestPool(t, PoolConfig{}, tc.proxy)
+			conn, err := NewTransport(p, quiet(TransportConfig{})).DialTunnel(t.Context(), "127.0.0.1:1")
+			if err == nil {
+				_ = conn.Close()
+				t.Fatal("expected an error")
+			}
+			if e := entryFor(t, p, tc.proxy); e.Failures != 1 {
+				t.Fatalf("failures = %d, want an immediate penalty", e.Failures)
+			}
+		})
+	}
+}

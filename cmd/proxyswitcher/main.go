@@ -137,7 +137,7 @@ func check(ctx context.Context, pool *switcher.Pool, concurrency int, stdout io.
 
 	total := len(pool.Snapshot())
 	if ctx.Err() != nil {
-		_, _ = fmt.Fprintf(stdout, "\nInterrupted: %d of %d proxies alive, out of %d probed\n", alive, len(results), total)
+		_, _ = fmt.Fprintf(stdout, "\nInterrupted: %d of %d probed proxies alive, out of %d in the pool\n", alive, len(results), total)
 		return 1
 	}
 	_, _ = fmt.Fprintf(stdout, "\n%d of %d proxies alive\n", alive, len(results))

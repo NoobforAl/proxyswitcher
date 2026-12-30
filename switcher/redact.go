@@ -17,9 +17,10 @@ func RedactURL(u *url.URL) string {
 }
 
 // userinfoRE matches the credentials part of a URL embedded in free-form
-// text. The password may contain characters url.Parse rejects, which is
-// exactly when a raw URL ends up inside an error message.
-var userinfoRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s"'@]+@`)
+// text. The password may contain characters url.Parse rejects, such as "/", "@"
+// or a quote, which is exactly when a raw URL ends up inside an error message. So
+// it removes everything up to the last "@", even if that costs part of a path.
+var userinfoRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@`)
 
 // RedactText removes URL credentials from arbitrary text. url.Parse and
 // net/http errors quote the URL they failed on, so any error that may

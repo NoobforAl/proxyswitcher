@@ -317,7 +317,11 @@ func TestTransport_UnsafeMethodSwitchesWhenTargetSawNothing(t *testing.T) {
 }
 
 func TestTransport_ProxyAuthRejectionSwitches(t *testing.T) {
-	rejecting, _ := targetProxy(t, always(http.StatusProxyAuthRequired))
+	rejecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Proxy-Authenticate", "Basic")
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(rejecting.Close)
 	good, _ := targetProxy(t, always(http.StatusOK))
 	p := newTestPool(t, PoolConfig{}, rejecting.URL, good.URL)
 	preferring(t, p, rejecting.URL)
